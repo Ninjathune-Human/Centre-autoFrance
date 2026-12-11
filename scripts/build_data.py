@@ -17,6 +17,7 @@ ATP = "https://data.alltheplaces.xyz"
 OVERPASS = ["https://overpass-api.de/api/interpreter",  # serveur principal, puis miroirs mondiaux
             "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
             "https://overpass.private.coffee/api/interpreter"]
+GEOCODER = "https://data.geopf.fr/geocodage/search"  # Base Adresse Nationale (IGN), 50 requêtes/s max
 DEPTS = "https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/departements-version-simplifiee.geojson"
 DOM = {"971": (15.8, 16.6, -61.9, -60.9), "972": (14.3, 14.95, -61.3, -60.75), "973": (2.0, 6.0, -54.7, -51.5),
        "974": (-21.5, -20.8, 55.1, 55.9), "976": (-13.1, -12.6, 44.9, 45.4)}
@@ -69,6 +70,27 @@ def features(raw):
         return [json.loads(l) for l in raw.splitlines() if l.strip().startswith("{")]
 
 
+def geocode(p):
+    """Position d'une adresse française via la Base Adresse Nationale, ou None."""
+    street = p.get("addr:street_address") or " ".join(x for x in (p.get("addr:housenumber"), p.get("addr:street")) if x)
+    q = " ".join(x for x in (street, p.get("addr:postcode"), p.get("addr:city")) if x).strip()
+    if len(q) < 5:
+        return None
+    params = {"q": q[:200], "limit": 1, "index": "address"}
+    if re.fullmatch(r"\d{5}", p.get("addr:postcode") or ""):
+        params["postcode"] = p["addr:postcode"]
+    try:
+        f = json.loads(get(GEOCODER + "?" + urllib.parse.urlencode(params)))["features"][0]
+        if f["properties"].get("score", 0) < 0.5:
+            return None
+        lng, lat = f["geometry"]["coordinates"][:2]
+        return lat, lng
+    except Exception:
+        return None
+    finally:
+        time.sleep(0.05)
+
+
 def atp():
     latest = json.loads(get(f"{ATP}/runs/latest.json"))
     raws = {}
@@ -95,18 +117,26 @@ def atp():
             print(f"All The Places {name} : absent du dernier passage")
             continue
         b = [n for n, _ in BRANDS].index(SPIDERS[name])
-        fs, kept, nogeo = features(raws[name]), 0, 0
+        fs, kept, nogeo, located = features(raws[name]), 0, 0, 0
         for f in fs:
             p, g = f.get("properties") or {}, f.get("geometry") or {}
-            if g.get("type") != "Point":
-                nogeo += 1
-                continue
             if p.get("end_date") or p.get("addr:country", "FR") not in FRANCE:
                 continue
+            if g.get("type") == "Point":
+                lat, lng = g["coordinates"][1], g["coordinates"][0]
+            else:  # pas de coordonnées : on localise l'adresse
+                nogeo += 1
+                pos = geocode(p)
+                if not pos:
+                    continue
+                (lat, lng), located = pos, located + 1
             street = p.get("addr:street_address") or " ".join(x for x in (p.get("addr:housenumber"), p.get("addr:street")) if x)
-            out.append(item(b, g["coordinates"][1], g["coordinates"][0], p, street))
+            it = item(b, lat, lng, p, street)
+            if g.get("type") != "Point":
+                it["geo"] = 1
+            out.append(it)
             kept += 1
-        print(f"All The Places {name} : {len(fs)} entités, {kept} gardées, {nogeo} sans coordonnées")
+        print(f"All The Places {name} : {len(fs)} entités, {kept} gardées, dont {located} localisées par adresse sur {nogeo} sans coordonnées")
     return out
 
 
@@ -198,9 +228,12 @@ def main():
     # est un doublon ; il complète seulement les champs manquants (SIRET, téléphone…).
     items, added = list(official), [0] * len(BRANDS)
     for o in community:
-        twin = next((it for it in official if it["b"] == o["b"]
-                     and abs(it["lat"] - o["lat"]) < 0.002 and abs(it["lng"] - o["lng"]) < 0.003), None)
+        twin = next((it for it in official if it["b"] == o["b"]  # 200 m, ou 1 km si localisé par adresse
+                     and abs(it["lat"] - o["lat"]) < (0.009 if it.get("geo") else 0.002)
+                     and abs(it["lng"] - o["lng"]) < (0.013 if it.get("geo") else 0.003)), None)
         if twin:
+            if twin.get("geo"):  # la position OpenStreetMap est plus précise que l'adresse
+                twin["lat"], twin["lng"] = o["lat"], o["lng"]
             for k, v in o.items():
                 twin.setdefault(k, v)
         else:
@@ -234,6 +267,8 @@ def main():
     for i, (name, _) in enumerate(BRANDS):
         n = sum(it["b"] == i for it in items)
         print(f"{name:12} {n:5}  " + ("(données publiées conservées)" if i in kept else f"(sites officiels {n - added[i]}, OpenStreetMap {added[i]})"))
+    for it in items:
+        it.pop("geo", None)
     with open("centres.json", "w", encoding="utf-8") as f:
         json.dump({"maj": date.today().isoformat(), "items": items}, f, ensure_ascii=False, separators=(",", ":"))
 
