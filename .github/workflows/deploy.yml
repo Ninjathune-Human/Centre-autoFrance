@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # pour déplacer le tag « deploye »
   pages: write
   id-token: write
 
@@ -24,12 +24,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - id: pages
+        uses: actions/configure-pages@v6
       - name: Collecte des centres
         run: python3 scripts/build_data.py
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: "."
       - name: Publication
         id: deployment
         uses: actions/deploy-pages@v5
+      - name: Tag deploye
+        run: |
+          git tag -f deploye
+          git push -f origin deploye

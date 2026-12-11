@@ -1,5 +1,5 @@
 """Construit centres.json : All The Places (sites officiels des enseignes) + OpenStreetMap."""
-import io, json, re, sys, time, unicodedata, urllib.parse, urllib.request, zipfile
+import io, json, os, re, sys, time, unicodedata, urllib.parse, urllib.request, zipfile
 from datetime import date
 
 BRANDS = [
@@ -21,20 +21,19 @@ DEPTS = "https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/d
 DOM = {"971": (15.8, 16.6, -61.9, -60.9), "972": (14.3, 14.95, -61.3, -60.75), "973": (2.0, 6.0, -54.7, -51.5),
        "974": (-21.5, -20.8, 55.1, 55.9), "976": (-13.1, -12.6, 44.9, 45.4)}
 RX = "Norauto|Feu ?Vert|Speedy|Midas|Point S( |$)|Euromaster|Vulco|Profil( ?Plus|[+])|Roady|Carter.?Cash|Eurorepar|Motrio|Top ?Garage"
-QUERY = f"""[out:json][timeout:300];
-area["ISO3166-1"="FR"][admin_level=2]->.fr;
-(
-  nwr["brand"~"^(Norauto|Feu Vert|Speedy|Midas|Point S|Euromaster|Vulco|Roady|Motrio|Top Garage)$"](area.fr);
-  nwr["shop"="car_repair"]["name"~"{RX}",i](area.fr);
-  nwr["shop"="tyres"]["name"~"{RX}",i](area.fr);
-  nwr["shop"="car_parts"]["name"~"{RX}",i](area.fr);
-);
-out center tags;"""
+HEAD = '[out:json][timeout:180];\narea["ISO3166-1"="FR"][admin_level=2]->.fr;\n'
+# Plusieurs petites requêtes plutôt qu'une grosse : si l'une échoue, les autres passent quand même.
+QUERIES = {
+    "enseignes": HEAD + 'nwr["brand"~"^(Norauto|Feu Vert|Speedy|Midas|Point S|Euromaster|Vulco|Roady|Motrio|Top Garage)$"](area.fr);\nout center tags;',
+    "enseignes (variantes)": HEAD + 'nwr["brand"~"^(Carter.?Cash.*|Profil( ?Plus|[+])|Eurorepar.*)$",i](area.fr);\nout center tags;',
+    **{f"noms ({shop})": HEAD + f'nwr["shop"="{shop}"]["name"~"{RX}",i](area.fr);\nout center tags;'
+       for shop in ("car_repair", "tyres", "car_parts")},
+}
 
 
 def get(url, data=None):
     req = urllib.request.Request(url, data=data, headers={"User-Agent": "centres-auto-france (GitHub Actions)"})
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with urllib.request.urlopen(req, timeout=240) as r:
         return r.read()
 
 
@@ -91,31 +90,53 @@ def atp():
                 except KeyError:
                     pass
     out = []
-    for name, raw in raws.items():
+    for name in SPIDERS:
+        if name not in raws:
+            print(f"All The Places {name} : absent du dernier passage")
+            continue
         b = [n for n, _ in BRANDS].index(SPIDERS[name])
-        for f in features(raw):
+        fs, kept, nogeo = features(raws[name]), 0, 0
+        for f in fs:
             p, g = f.get("properties") or {}, f.get("geometry") or {}
-            if g.get("type") != "Point" or p.get("end_date") or p.get("addr:country", "FR") not in FRANCE:
+            if g.get("type") != "Point":
+                nogeo += 1
+                continue
+            if p.get("end_date") or p.get("addr:country", "FR") not in FRANCE:
                 continue
             street = p.get("addr:street_address") or " ".join(x for x in (p.get("addr:housenumber"), p.get("addr:street")) if x)
             out.append(item(b, g["coordinates"][1], g["coordinates"][0], p, street))
+            kept += 1
+        print(f"All The Places {name} : {len(fs)} entités, {kept} gardées, {nogeo} sans coordonnées")
     return out
 
 
-def osm():
+def overpass(label, query):
     for attempt, url in enumerate(OVERPASS * 2):
         try:
-            data = json.loads(get(url, urllib.parse.urlencode({"data": QUERY}).encode()))
-            if not data.get("elements"):
+            data = json.loads(get(url, urllib.parse.urlencode({"data": query}).encode()))
+            if "elements" not in data or (data.get("remark") and not data["elements"]):
                 raise RuntimeError(data.get("remark") or "réponse vide")
-            break
+            print(f"Overpass {label} : {len(data['elements'])} objets ({url.split('/')[2]})")
+            return data["elements"]
         except Exception as e:
-            print(f"Overpass {url} : {e}")
-            if attempt == len(OVERPASS) * 2 - 1:
-                raise
-            time.sleep(30)
+            print(f"Overpass {label}, {url.split('/')[2]} : {str(e)[:120]}")
+            if attempt < len(OVERPASS) * 2 - 1:
+                time.sleep(20)
+    print(f"Overpass {label} : abandon après {len(OVERPASS) * 2} essais")
+    return []
+
+
+def osm():
+    elements, seen = [], set()
+    for label, query in QUERIES.items():
+        for e in overpass(label, query):
+            if (e["type"], e["id"]) not in seen:
+                seen.add((e["type"], e["id"]))
+                elements.append(e)
+    if not elements:
+        raise RuntimeError("aucune requête n'a abouti")
     out = []
-    for e in data["elements"]:
+    for e in elements:
         t = e.get("tags", {})
         lat, lng = e.get("lat", e.get("center", {}).get("lat")), e.get("lon", e.get("center", {}).get("lon"))
         b = brand_of(t.get("brand"), t.get("name"))
@@ -185,6 +206,20 @@ def main():
         else:
             items.append(o)
             added[o["b"]] += 1
+    # Si une source a échoué cette semaine, on garde pour l'enseigne concernée les données déjà publiées.
+    kept = set()
+    if os.environ.get("PAGES_URL"):
+        try:
+            prev = json.loads(get(os.environ["PAGES_URL"].rstrip("/") + "/centres.json"))["items"]
+            for i, (name, _) in enumerate(BRANDS):
+                old = [it for it in prev if it["b"] == i]
+                new = sum(it["b"] == i for it in items)
+                if new < len(old) / 2:
+                    items = [it for it in items if it["b"] != i] + [{k: v for k, v in it.items() if k != "d"} for it in old]
+                    kept.add(i)
+                    print(f"{name} : {new} trouvés cette semaine contre {len(old)} publiés, données publiées conservées")
+        except Exception as e:
+            print(f"Données déjà publiées illisibles : {str(e)[:120]}")
     if not items:
         sys.exit("Aucune donnée récupérée, centres.json non écrit.")
     try:
@@ -198,7 +233,7 @@ def main():
     print(f"Centres sans département : {sum('d' not in it for it in items)}")
     for i, (name, _) in enumerate(BRANDS):
         n = sum(it["b"] == i for it in items)
-        print(f"{name:12} {n:5}  (sites officiels {n - added[i]}, OpenStreetMap {added[i]})")
+        print(f"{name:12} {n:5}  " + ("(données publiées conservées)" if i in kept else f"(sites officiels {n - added[i]}, OpenStreetMap {added[i]})"))
     with open("centres.json", "w", encoding="utf-8") as f:
         json.dump({"maj": date.today().isoformat(), "items": items}, f, ensure_ascii=False, separators=(",", ":"))
 
