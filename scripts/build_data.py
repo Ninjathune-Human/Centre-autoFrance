@@ -1,5 +1,5 @@
 """Construit centres.json : All The Places (sites officiels des enseignes) + OpenStreetMap."""
-import io, json, os, re, sys, time, unicodedata, urllib.parse, urllib.request, zipfile
+import io, json, math, os, re, sys, time, unicodedata, urllib.parse, urllib.request, zipfile
 from datetime import date
 
 BRANDS = [
@@ -84,7 +84,8 @@ def geocode(p):
         if f["properties"].get("score", 0) < 0.5:
             return None
         lng, lat = f["geometry"]["coordinates"][:2]
-        return lat, lng
+        # « housenumber » : position du numéro ; sinon centre de la rue ou de la commune, parfois à plusieurs km
+        return lat, lng, f["properties"].get("type") == "housenumber"
     except Exception:
         return None
     finally:
@@ -129,11 +130,11 @@ def atp():
                 pos = geocode(p)
                 if not pos:
                     continue
-                (lat, lng), located = pos, located + 1
+                (lat, lng, precise), located = pos, located + 1
             street = p.get("addr:street_address") or " ".join(x for x in (p.get("addr:housenumber"), p.get("addr:street")) if x)
             it = item(b, lat, lng, p, street)
             if g.get("type") != "Point":
-                it["geo"] = 1
+                it["geo"] = 1 if precise else 2
             out.append(it)
             kept += 1
         print(f"All The Places {name} : {len(fs)} entités, {kept} gardées, dont {located} localisées par adresse sur {nogeo} sans coordonnées")
@@ -213,6 +214,12 @@ def dep_of(it, deps):
     return None
 
 
+def km(a, b):
+    r = math.pi / 180
+    h = math.sin((b["lat"] - a["lat"]) * r / 2) ** 2 + math.cos(a["lat"] * r) * math.cos(b["lat"] * r) * math.sin((b["lng"] - a["lng"]) * r / 2) ** 2
+    return 12742 * math.asin(math.sqrt(h))
+
+
 def main():
     try:
         official = atp()
@@ -224,21 +231,37 @@ def main():
     except Exception as e:
         print(f"OpenStreetMap indisponible : {e}")
         community = []
-    # Fusion : un centre OpenStreetMap à moins de 200 m d'un centre officiel de la même enseigne
-    # est un doublon ; il complète seulement les champs manquants (SIRET, téléphone…).
-    items, added = list(official), [0] * len(BRANDS)
-    for o in community:
-        twin = next((it for it in official if it["b"] == o["b"]  # 200 m, ou 1 km si localisé par adresse
-                     and abs(it["lat"] - o["lat"]) < (0.009 if it.get("geo") else 0.002)
-                     and abs(it["lng"] - o["lng"]) < (0.013 if it.get("geo") else 0.003)), None)
+    # Fusion des deux sources (même enseigne) :
+    # 1. un centre officiel localisé par adresse prend le centre OpenStreetMap le plus proche, à moins de
+    #    1,5 km si l'adresse avait un numéro, 5 km sinon ; la position OpenStreetMap, plus précise, est gardée ;
+    # 2. un centre officiel avec coordonnées absorbe un centre OpenStreetMap à moins de 200 m ;
+    # 3. un centre officiel placé seulement au centre de la rue ou de la commune, sans jumeau, est écarté.
+    def merge(twin, o):
+        if twin.get("geo"):
+            twin["lat"], twin["lng"] = o["lat"], o["lng"]
+        for k, v in o.items():
+            twin.setdefault(k, v)
+
+    rest = list(community)
+    for it in sorted((x for x in official if x.get("geo")), key=lambda x: x["geo"]):
+        cands = [(km(it, o), o) for o in rest if o["b"] == it["b"]]
+        d, o = min(cands, key=lambda c: c[0], default=(None, None))
+        if o and d < (1.5 if it["geo"] == 1 else 5):
+            merge(it, o)
+            rest.remove(o)
+            it["geo"] = 0
+    added = [0] * len(BRANDS)
+    dropped = [x for x in official if x.get("geo") == 2]
+    items = [x for x in official if x.get("geo") != 2]
+    for o in rest:
+        twin = next((it for it in items if it["b"] == o["b"] and not it.get("geo") and km(it, o) < 0.2), None)
         if twin:
-            if twin.get("geo"):  # la position OpenStreetMap est plus précise que l'adresse
-                twin["lat"], twin["lng"] = o["lat"], o["lng"]
-            for k, v in o.items():
-                twin.setdefault(k, v)
+            merge(twin, o)
         else:
             items.append(o)
             added[o["b"]] += 1
+    if dropped:
+        print(f"Centres officiels écartés, adresse trop imprécise et absents d'OpenStreetMap : {len(dropped)}")
     # Si une source a échoué cette semaine, on garde pour l'enseigne concernée les données déjà publiées.
     kept = set()
     if os.environ.get("PAGES_URL"):
